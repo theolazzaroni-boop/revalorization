@@ -2,10 +2,16 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "Next.js dev",
+      "name": "portfolio",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["serve", "-p", "3333", "."],
+      "port": 3333
+    },
+    {
+      "name": "voxa-landing",
       "runtimeExecutable": "/Users/theo/.nvm/versions/node/v24.12.0/bin/node",
-      "runtimeArgs": ["node_modules/next/dist/bin/next", "dev"],
-      "port": 3000
+      "runtimeArgs": ["/Users/theo/Desktop/portfolio-theo/.claude/worktrees/xenodochial-mcnulty/node_modules/.bin/next", "dev", "--port", "3456"],
+      "port": 3456
     }
   ]
 }

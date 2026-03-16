@@ -1,256 +1,161 @@
-import { createClient } from "@/lib/supabase/server";
+import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import Link from "next/link";
-import ListingsChart from "./ListingsChart";
-
-const STATUS_CONFIG = {
-  SUBMITTED:  { label: "Nouvelle",   color: "bg-blue-100 text-blue-700",       dot: "bg-blue-500" },
-  SCHEDULED:  { label: "Planifiée",  color: "bg-amber-100 text-amber-700",     dot: "bg-amber-500" },
-  COLLECTED:  { label: "Collectée",  color: "bg-emerald-100 text-emerald-700", dot: "bg-emerald-500" },
-  CANCELLED:  { label: "Annulée",    color: "bg-gray-100 text-gray-500",       dot: "bg-gray-400" },
-  DRAFT:      { label: "Brouillon",  color: "bg-gray-100 text-gray-500",       dot: "bg-gray-300" },
-} as const;
-
-const CATEGORY_ICONS: Record<string, string> = {
-  PLASTIC: "♻️", METAL: "⚙️", WOOD: "🪵", ELECTRONIC: "💻",
-  PAPER: "📦", GLASS: "🔷", TEXTILE: "👕", OTHER: "🗃️",
-};
-
-const EVENT_LABELS: Record<string, string> = {
-  SUBMITTED:  "Demande soumise",
-  SCHEDULED:  "Collecte planifiée",
-  COLLECTED:  "Collectée",
-  RECEIVED:   "Lot réceptionné",
-  SOLD:       "Vendu",
-};
-
-async function getTenantId(email: string | undefined) {
-  if (!email) return null;
-  const user = await prisma.user.findFirst({ where: { email } });
-  if (user) return user.tenantId;
-  const tenant = await prisma.tenant.findFirst();
-  return tenant?.id ?? null;
-}
-
-function getWeekLabel(date: Date): string {
-  const d = new Date(date);
-  d.setHours(0, 0, 0, 0);
-  d.setDate(d.getDate() - d.getDay() + 1);
-  return d.toLocaleDateString("fr-FR", { day: "numeric", month: "short" });
-}
 
 export default async function DashboardPage() {
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-  const tenantId = await getTenantId(user?.email);
+  const session = await auth();
+  const userId = session!.user!.id!;
 
-  if (!tenantId) {
-    return (
-      <div className="p-8 text-center text-gray-500">
-        Aucun tenant configuré. Lancez le seed via <code className="text-xs bg-gray-100 px-1 rounded">/api/dev/seed</code>.
-      </div>
-    );
-  }
-
-  const now = new Date();
-  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-  const eightWeeksAgo = new Date(now.getTime() - 8 * 7 * 24 * 60 * 60 * 1000);
-
-  const [
-    pendingCount,
-    collectedListings,
-    revenueAgg,
-    recentListings,
-    recentEvents,
-    chartListings,
-  ] = await Promise.all([
-    prisma.surplusListing.count({ where: { tenantId, status: "SUBMITTED" } }),
-    prisma.surplusListing.findMany({
-      where: { tenantId, status: "COLLECTED", updatedAt: { gte: startOfMonth } },
-      select: { quantityEstimated: true },
-    }),
-    prisma.saleOrder.aggregate({
-      where: { tenantId, status: { in: ["CONFIRMED", "DELIVERED"] } },
-      _sum: { totalPrice: true },
-    }),
-    prisma.surplusListing.findMany({
-      where: { tenantId },
-      orderBy: { createdAt: "desc" },
-      take: 5,
-      include: {
-        partner: { select: { name: true } },
-        material: { select: { name: true, category: true } },
+  const company = await prisma.company.findUnique({
+    where: { userId },
+    include: {
+      quotes: {
+        orderBy: { createdAt: "desc" },
+        take: 5,
+        include: { client: true },
       },
-    }),
-    prisma.traceEvent.findMany({
-      where: { tenantId },
-      orderBy: { createdAt: "desc" },
-      take: 8,
-      include: {
-        user: { select: { name: true } },
-        partner: { select: { name: true } },
+      invoices: {
+        orderBy: { createdAt: "desc" },
+        take: 5,
+        include: { client: true },
       },
-    }),
-    prisma.surplusListing.findMany({
-      where: { tenantId, createdAt: { gte: eightWeeksAgo } },
-      select: { createdAt: true, status: true },
-    }),
-  ]);
+    },
+  });
 
-  const tonnesCollectees = collectedListings.reduce((sum, l) => sum + l.quantityEstimated, 0);
-  const ca = revenueAgg._sum.totalPrice ?? 0;
+  const quoteCount = company ? await prisma.quote.count({ where: { companyId: company.id } }) : 0;
+  const invoiceCount = company ? await prisma.invoice.count({ where: { companyId: company.id } }) : 0;
 
-  // Graphique : grouper par semaine
-  const weekMap: Record<string, { Nouvelles: number; Planifiées: number; Collectées: number; Annulées: number }> = {};
-  for (let i = 7; i >= 0; i--) {
-    const d = new Date(now.getTime() - i * 7 * 24 * 60 * 60 * 1000);
-    weekMap[getWeekLabel(d)] = { Nouvelles: 0, Planifiées: 0, Collectées: 0, Annulées: 0 };
-  }
-  const STATUS_TO_KEY: Record<string, keyof (typeof weekMap)[string]> = {
-    SUBMITTED: "Nouvelles", DRAFT: "Nouvelles",
-    SCHEDULED: "Planifiées",
-    COLLECTED: "Collectées",
-    CANCELLED: "Annulées",
+  const STATUS_LABEL: Record<string, string> = {
+    DRAFT: "Brouillon",
+    SENT: "Envoyé",
+    ACCEPTED: "Accepté",
+    REFUSED: "Refusé",
+    EXPIRED: "Expiré",
+    PAID: "Payé",
+    OVERDUE: "En retard",
+    CANCELLED: "Annulé",
   };
-  for (const l of chartListings) {
-    const key = getWeekLabel(l.createdAt);
-    const col = STATUS_TO_KEY[l.status];
-    if (weekMap[key] && col) weekMap[key][col]++;
-  }
-  const chartData = Object.entries(weekMap).map(([week, counts]) => ({ week, ...counts }));
 
-  const kpis = [
-    {
-      label: "En attente",
-      value: pendingCount,
-      sub: "annonce" + (pendingCount > 1 ? "s" : "") + " à traiter",
-      color: "text-blue-600",
-      bg: "bg-blue-50",
-      icon: "📋",
-      href: "/listings?status=SUBMITTED",
-    },
-    {
-      label: "Collectées ce mois",
-      value: `${tonnesCollectees.toLocaleString("fr-FR")} t`,
-      sub: "tonnes valorisées",
-      color: "text-emerald-600",
-      bg: "bg-emerald-50",
-      icon: "♻️",
-      href: "/listings?status=COLLECTED",
-    },
-    {
-      label: "Chiffre d'affaires",
-      value: ca > 0 ? `${ca.toLocaleString("fr-FR")} €` : "—",
-      sub: "commandes confirmées",
-      color: "text-violet-600",
-      bg: "bg-violet-50",
-      icon: "💶",
-      href: "/orders",
-    },
-  ];
+  const STATUS_COLOR: Record<string, string> = {
+    DRAFT: "bg-[#F5F5F5] text-[#888888]",
+    SENT: "bg-blue-50 text-blue-600",
+    ACCEPTED: "bg-green-50 text-green-600",
+    REFUSED: "bg-red-50 text-red-600",
+    EXPIRED: "bg-orange-50 text-orange-600",
+    PAID: "bg-green-50 text-green-600",
+    OVERDUE: "bg-red-50 text-red-600",
+    CANCELLED: "bg-[#F5F5F5] text-[#888888]",
+  };
 
   return (
-    <div className="p-8">
+    <div className="max-w-4xl">
+      {/* Header */}
       <div className="mb-8">
-        <h1 className="text-2xl font-bold text-gray-900">Vue d'ensemble</h1>
-        <p className="text-sm text-gray-500 mt-1 capitalize">
-          {now.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
+        <h1
+          className="text-2xl font-bold text-[#111111] mb-1"
+          style={{ letterSpacing: "-0.02em" }}
+        >
+          Bonjour 👋
+        </h1>
+        <p className="text-sm text-[#888888]">
+          {company ? company.name : "Complétez vos informations entreprise pour commencer."}
         </p>
       </div>
 
-      {/* KPIs */}
-      <div className="grid grid-cols-3 gap-4 mb-6">
-        {kpis.map((kpi) => (
+      {/* Setup banner si pas de company */}
+      {!company && (
+        <div className="bg-[#111111] text-white rounded-2xl p-6 mb-8 flex items-center justify-between">
+          <div>
+            <p className="font-semibold mb-1">Configurez votre entreprise</p>
+            <p className="text-sm text-white/70">
+              Ajoutez vos informations pour générer vos premiers devis.
+            </p>
+          </div>
           <Link
-            key={kpi.label}
-            href={kpi.href}
-            className="bg-white rounded-xl border border-gray-200 p-5 hover:border-gray-300 transition-colors"
+            href="/parametres"
+            className="shrink-0 bg-white text-[#111111] text-sm font-medium px-4 py-2 rounded-xl hover:bg-[#F0F0F0] transition-colors"
           >
-            <div className={`w-9 h-9 rounded-lg ${kpi.bg} flex items-center justify-center mb-3 text-lg`}>
-              {kpi.icon}
-            </div>
-            <p className="text-xs font-medium text-gray-500 uppercase tracking-wide">{kpi.label}</p>
-            <p className={`text-3xl font-bold mt-1 ${kpi.color}`}>{kpi.value}</p>
-            <p className="text-xs text-gray-400 mt-1">{kpi.sub}</p>
+            Configurer →
           </Link>
-        ))}
+        </div>
+      )}
+
+      {/* Stats */}
+      <div className="grid grid-cols-2 gap-4 mb-8">
+        <div className="bg-white border border-[#EEEEEE] rounded-2xl p-5">
+          <p className="text-xs text-[#888888] mb-1">Devis</p>
+          <p className="text-3xl font-bold text-[#111111]" style={{ letterSpacing: "-0.02em" }}>
+            {quoteCount}
+          </p>
+        </div>
+        <div className="bg-white border border-[#EEEEEE] rounded-2xl p-5">
+          <p className="text-xs text-[#888888] mb-1">Factures</p>
+          <p className="text-3xl font-bold text-[#111111]" style={{ letterSpacing: "-0.02em" }}>
+            {invoiceCount}
+          </p>
+        </div>
       </div>
 
-      {/* Graphique */}
-      <div className="bg-white rounded-xl border border-gray-200 p-5 mb-6">
-        <h2 className="text-sm font-semibold text-gray-900 mb-0.5">Annonces par semaine</h2>
-        <p className="text-xs text-gray-400 mb-4">8 dernières semaines · par statut à la création</p>
-        <ListingsChart data={chartData} />
-      </div>
+      {/* CTA Nouveau devis */}
+      <Link
+        href="/devis/new"
+        className="flex items-center gap-3 bg-[#111111] text-white rounded-2xl p-5 mb-8 hover:bg-[#222222] transition-colors group"
+      >
+        <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
+            <rect x="5" y="1" width="3" height="9" rx="1.5" fill="white" />
+            <path d="M1.5 7C1.5 10.59 4.69 13.5 8.5 13.5S15.5 10.59 15.5 7" stroke="white" strokeWidth="1.5" strokeLinecap="round" />
+            <line x1="8.5" y1="13.5" x2="8.5" y2="15.5" stroke="white" strokeWidth="1.5" strokeLinecap="round" />
+            <line x1="3" y1="17" x2="14" y2="17" stroke="white" strokeWidth="1.5" strokeLinecap="round" />
+          </svg>
+        </div>
+        <div>
+          <p className="font-semibold text-sm">Créer un nouveau devis</p>
+          <p className="text-xs text-white/60">Dictez, Voxa rédige</p>
+        </div>
+        <span className="ml-auto text-white/40 group-hover:text-white/70 transition-colors">→</span>
+      </Link>
 
-      {/* Activité */}
-      <div className="grid grid-cols-2 gap-6">
-        {/* Dernières annonces */}
-        <div className="bg-white rounded-xl border border-gray-200 p-5">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-sm font-semibold text-gray-900">Dernières annonces</h2>
-            <Link href="/listings" className="text-xs text-emerald-600 hover:text-emerald-700">
-              Voir tout →
+      {/* Derniers devis */}
+      <div className="bg-white border border-[#EEEEEE] rounded-2xl overflow-hidden mb-6">
+        <div className="px-5 py-4 border-b border-[#EEEEEE] flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-[#111111]">Derniers devis</h2>
+          <Link href="/devis" className="text-xs text-[#888888] hover:text-[#111111] transition-colors">
+            Voir tout →
+          </Link>
+        </div>
+        {company?.quotes.length ? (
+          <ul className="divide-y divide-[#F5F5F5]">
+            {company.quotes.map((q) => (
+              <li key={q.id}>
+                <Link
+                  href={`/devis/${q.id}`}
+                  className="flex items-center justify-between px-5 py-3.5 hover:bg-[#FAFAFA] transition-colors"
+                >
+                  <div>
+                    <p className="text-sm font-medium text-[#111111]">{q.number}</p>
+                    <p className="text-xs text-[#888888]">{q.client?.name ?? "Sans client"}</p>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="text-sm font-medium text-[#111111]">
+                      {q.totalTTC.toLocaleString("fr-FR", { style: "currency", currency: "EUR" })}
+                    </span>
+                    <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${STATUS_COLOR[q.status]}`}>
+                      {STATUS_LABEL[q.status]}
+                    </span>
+                  </div>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <div className="px-5 py-10 text-center">
+            <p className="text-sm text-[#BBBBBB]">Aucun devis pour l&apos;instant.</p>
+            <Link href="/devis/new" className="text-sm text-[#111111] underline underline-offset-4 mt-2 inline-block">
+              Créer le premier →
             </Link>
           </div>
-          {recentListings.length === 0 ? (
-            <p className="text-sm text-gray-400 text-center py-6">Aucune annonce</p>
-          ) : (
-            <ul className="space-y-3">
-              {recentListings.map((listing) => {
-                const cfg = STATUS_CONFIG[listing.status as keyof typeof STATUS_CONFIG] ?? STATUS_CONFIG.DRAFT;
-                const icon = CATEGORY_ICONS[listing.material.category] ?? "🗃️";
-                return (
-                  <li key={listing.id}>
-                    <Link href={`/listings/${listing.id}`} className="flex items-center justify-between group">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="text-base shrink-0">{icon}</span>
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-gray-900 truncate group-hover:text-emerald-700 transition-colors">
-                            {listing.material.name}
-                          </p>
-                          <p className="text-xs text-gray-400 truncate">{listing.partner.name}</p>
-                        </div>
-                      </div>
-                      <span className={`ml-3 shrink-0 inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full ${cfg.color}`}>
-                        <span className={`w-1.5 h-1.5 rounded-full ${cfg.dot}`} />
-                        {cfg.label}
-                      </span>
-                    </Link>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-
-        {/* Activité récente */}
-        <div className="bg-white rounded-xl border border-gray-200 p-5">
-          <h2 className="text-sm font-semibold text-gray-900 mb-4">Activité récente</h2>
-          {recentEvents.length === 0 ? (
-            <p className="text-sm text-gray-400 text-center py-6">Aucune activité</p>
-          ) : (
-            <ol className="relative border-l border-gray-100 space-y-3 pl-4">
-              {recentEvents.map((event) => {
-                const actor = event.user?.name ?? event.partner?.name ?? "Système";
-                return (
-                  <li key={event.id} className="relative">
-                    <span className="absolute -left-[17px] top-1 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-white" />
-                    <p className="text-sm text-gray-900 font-medium leading-tight">
-                      {EVENT_LABELS[event.eventType] ?? event.eventType}
-                    </p>
-                    <p className="text-xs text-gray-400 mt-0.5">
-                      {new Date(event.createdAt).toLocaleString("fr-FR", {
-                        day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
-                      })}
-                      {" · "}{actor}
-                    </p>
-                  </li>
-                );
-              })}
-            </ol>
-          )}
-        </div>
+        )}
       </div>
     </div>
   );
